@@ -37,7 +37,7 @@ const uint8_t CAL_PIN = 10;
 const uint8_t LED_PIN = 13;
 
 // Settings you can tune
-const unsigned long WINDOW_MS = 20;   // length of one measuring window
+const unsigned long WINDOW_MS = 20;   // length of one measuring window, loop every 20ms
 const float ON_LEVEL = 0.30;          // effort needed to switch a channel on (0 is rest, 1 is strong)
 const float OFF_LEVEL = 0.20;         // effort below which the channel switches off again
 const float SMOOTH = 0.4;             // weight of the newest window in the running average
@@ -63,8 +63,8 @@ CalData cal;
 // Working values
 float reading[NCH];       // average reading over the window, in ADC steps
 float level[NCH];         // smoothed effort from 0 to 1
-bool active[NCH];
-bool faulty[NCH];
+bool active[NCH]; //channel active?
+bool faulty[NCH];//fault check tf
 uint16_t topCount[NCH];   // how many windows in a row the reading has been at the limit
 
 bool enabled = START_ENABLED;
