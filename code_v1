@@ -14,11 +14,13 @@
     A3  OUTPUT of the DOWN channel
     A4  OUTPUT of the CLICK channel
     GND joined to the circuit GND (use a USB isolator when electrodes are on a person)
-    D9  push button to GND that turns mouse control on or off
+    D9  push button to GND that starts or ends, the same as typing s or e
     D10 push button to GND that starts calibration
-    D13 status LED, on means mouse control is on, fast blinking means a channel fault
+    D13 status LED, on means running, fast blinking means a channel fault
 
   Serial Monitor at 115200 baud
+    type s  to start measuring and controlling the mouse
+    type e  to end, the Leonardo then waits and does nothing until s is typed again
     type c  to calibrate
     type p  to change the Serial Plotter output (off, then effort, then volts)
 */
@@ -47,7 +49,7 @@ const float ADC_TOP = 1000;           // readings above this are at the 5 V limi
 const float MIN_SPAN = 20;            // a squeeze must raise a channel by more than 20 steps (about 0.1 V) in calibration, or the channel is switched off
 const uint16_t FAULT_WINDOWS = 150;   // 150 windows of 20 ms, so 3 seconds stuck at the limit is a fault
 const unsigned long CLICK_FREEZE_MS = 200;  // cursor is held still just after a click starts
-const bool START_ENABLED = true;      // mouse control is on after power up
+const bool START_RUNNING = false;     // after power up the Leonardo waits for s or the D9 button
 const float VOLTS_PER_COUNT = 5.0 / 1023.0;
 
 // Calibration data kept in EEPROM so it survives power off.
@@ -68,7 +70,7 @@ bool active[NCH];
 bool faulty[NCH];
 uint16_t topCount[NCH];   // how many windows in a row the reading has been at the limit
 
-bool enabled = START_ENABLED;
+bool running = START_RUNNING;
 bool clickHeld = false;
 unsigned long freezeUntil = 0;
 uint8_t plotMode = 0;     // 0 off, 1 effort, 2 volts
@@ -209,13 +211,26 @@ bool buttonPressed(uint8_t pin, uint8_t &lastRead, unsigned long &lastChange, ui
 }
 
 
-void setEnabled(bool on) {
-  enabled = on;
-  if (!enabled && clickHeld) {
+// Start or end measuring and mouse control
+void setRunning(bool on) {
+  running = on;
+  if (clickHeld) {
     Mouse.release(MOUSE_LEFT);
     clickHeld = false;
   }
-  Serial.println(enabled ? F("Mouse control ON") : F("Mouse control OFF"));
+  // Every run starts from rest, so old values cannot cause a move or a click
+  for (uint8_t c = 0; c < NCH; c++) {
+    level[c] = 0;
+    active[c] = false;
+    faulty[c] = false;
+    topCount[c] = 0;
+  }
+  if (running) {
+    Serial.println(F("Started. Type e to end."));
+  } else {
+    digitalWrite(LED_PIN, LOW);
+    Serial.println(F("Ended. Type s to start again."));
+  }
 }
 
 
@@ -242,22 +257,29 @@ void setup() {
   } else {
     Serial.println(F("Calibration loaded."));
   }
+  Serial.println(F("Type s to start, e to end, c to calibrate, p for the plotter."));
 
   Mouse.begin();
 }
 
 
 void loop() {
-  measureWindow();
-
-  // Buttons and serial commands
-  if (buttonPressed(ENABLE_PIN, enLast, enChange, enStable)) setEnabled(!enabled);
+  // Buttons and serial commands are checked first, so they work whether or not it is running
+  if (buttonPressed(ENABLE_PIN, enLast, enChange, enStable)) setRunning(!running);
   if (buttonPressed(CAL_PIN, calLast, calChange, calStable)) calibrate();
   if (Serial.available()) {
     char ch = Serial.read();
+    if ((ch == 's' || ch == 'S') && !running) setRunning(true);
+    if ((ch == 'e' || ch == 'E') && running) setRunning(false);
     if (ch == 'c' || ch == 'C') calibrate();
     if (ch == 'p' || ch == 'P') plotMode = (plotMode + 1) % 3;
   }
+
+  // After e, stop here. Nothing is measured and the mouse is left alone.
+  // The loop only keeps checking for s, c, p or a button press.
+  if (!running) return;
+
+  measureWindow();
 
   // Effort, faults and on or off decision for each channel
   bool anyFault = false;
@@ -303,10 +325,10 @@ void loop() {
   if (anyFault) {
     digitalWrite(LED_PIN, (millis() / 100) % 2);
   } else {
-    digitalWrite(LED_PIN, enabled ? HIGH : LOW);
+    digitalWrite(LED_PIN, HIGH);
   }
 
-  if (enabled) {
+  if (running) {
     unsigned long now = millis();
 
     // Left click, held for as long as the CLICK muscle is active so dragging works
