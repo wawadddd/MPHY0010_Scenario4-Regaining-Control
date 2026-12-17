@@ -37,13 +37,14 @@ const uint8_t CAL_PIN = 10;
 const uint8_t LED_PIN = 13;
 
 // Settings you can tune
-const unsigned long WINDOW_MS = 20;   // length of one measuring window, loop every 20ms
+const unsigned long WINDOW_MS = 20;   // length of one measuring window
 const float ON_LEVEL = 0.30;          // effort needed to switch a channel on (0 is rest, 1 is strong)
 const float OFF_LEVEL = 0.20;         // effort below which the channel switches off again
 const float SMOOTH = 0.4;             // weight of the newest window in the running average
 const int MIN_SPEED = 1;              // cursor pixels per window at a light contraction
 const int MAX_SPEED = 12;             // cursor pixels per window at a strong contraction
 const float ADC_TOP = 1000;           // readings above this are at the 5 V limit set by D5
+const float MIN_SPAN = 20;            // a squeeze must raise a channel by more than 20 steps (about 0.1 V) in calibration, or the channel is switched off
 const uint16_t FAULT_WINDOWS = 150;   // 150 windows of 20 ms, so 3 seconds stuck at the limit is a fault
 const unsigned long CLICK_FREEZE_MS = 200;  // cursor is held still just after a click starts
 const bool START_ENABLED = true;      // mouse control is on after power up
@@ -52,7 +53,7 @@ const float VOLTS_PER_COUNT = 5.0 / 1023.0;
 // Calibration data kept in EEPROM so it survives power off.
 // The magic number is different from the pulse version of this sketch,
 // so calibration saved by that version is ignored.
-const uint16_t CAL_MAGIC = 0xE3A6;
+const uint16_t CAL_MAGIC = 0xE3A7;   // changed because weak channels are now saved differently, so old calibrations are ignored
 struct CalData {
   uint16_t magic;
   float rest[NCH];   // reading at rest, in ADC steps (0 to 1023)
@@ -63,8 +64,8 @@ CalData cal;
 // Working values
 float reading[NCH];       // average reading over the window, in ADC steps
 float level[NCH];         // smoothed effort from 0 to 1
-bool active[NCH]; //channel active?
-bool faulty[NCH];//fault check tf
+bool active[NCH];
+bool faulty[NCH];
 uint16_t topCount[NCH];   // how many windows in a row the reading has been at the limit
 
 bool enabled = START_ENABLED;
@@ -162,11 +163,10 @@ void calibrate() {
     // Use 80 percent of the peak so a comfortable contraction reaches full effort
     cal.maxv[c] = cal.rest[c] + 0.8 * (peak - cal.rest[c]);
 
-    if (cal.maxv[c] - cal.rest[c] < 20) {
+    if (cal.maxv[c] - cal.rest[c] <= MIN_SPAN) {
       Serial.print(F("Warning, very small signal on "));
       Serial.print(chanName[c]);
-      Serial.println(F(". Check the electrodes, or raise R12 to give this channel more gain."));
-      cal.maxv[c] = cal.rest[c] + 20;
+      Serial.println(F(". This channel is switched off until the next calibration. Check its electrodes, or raise R12 to give it more gain."));
     }
     if (peak > ADC_TOP) {
       Serial.print(F("Warning, "));
@@ -262,7 +262,11 @@ void loop() {
   // Effort, faults and on or off decision for each channel
   bool anyFault = false;
   for (uint8_t c = 0; c < NCH; c++) {
-    float n = normalise(c, reading[c]);
+    // A channel whose squeeze barely changed its reading during calibration has no
+    // usable signal, for example a pin with nothing connected. It is ignored, so
+    // random noise on it can never move the cursor or click.
+    bool usable = (cal.maxv[c] - cal.rest[c]) > MIN_SPAN;
+    float n = usable ? normalise(c, reading[c]) : 0;
     level[c] = SMOOTH * n + (1 - SMOOTH) * level[c];
 
     // A reading stuck at the 5 V limit for 3 seconds usually means an electrode
@@ -286,7 +290,7 @@ void loop() {
     faulty[c] = nowFaulty;
     if (faulty[c]) anyFault = true;
 
-    if (faulty[c]) {
+    if (faulty[c] || !usable) {
       active[c] = false;
     } else if (!active[c] && level[c] > ON_LEVEL) {
       active[c] = true;
