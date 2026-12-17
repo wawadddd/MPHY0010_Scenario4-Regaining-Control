@@ -14,8 +14,8 @@
     A3  OUTPUT of the DOWN channel
     A4  OUTPUT of the CLICK channel
     GND joined to the circuit GND (use a USB isolator when electrodes are on a person)
-    D9  push button to GND that starts or ends, the same as typing s or e
-    D10 push button to GND that starts calibration
+     starts or ends, the same as typing s or e
+   calibration c
     D13 status LED, on means running, fast blinking means a channel fault
 
   Serial Monitor at 115200 baud
