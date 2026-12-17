@@ -14,8 +14,8 @@
     A3  OUTPUT of the DOWN channel
     A4  OUTPUT of the CLICK channel
     GND joined to the circuit GND (use a USB isolator when electrodes are on a person)
-     starts or ends, the same as typing s or e
-   calibration c
+    D9  push button to GND that starts or ends, the same as typing s or e
+    D10 push button to GND that starts calibration
     D13 status LED, on means running, fast blinking means a channel fault
 
   Serial Monitor at 115200 baud
@@ -49,6 +49,8 @@ const float ADC_TOP = 1000;           // readings above this are at the 5 V limi
 const float MIN_SPAN = 20;            // a squeeze must raise a channel by more than 20 steps (about 0.1 V) in calibration, or the channel is switched off
 const uint16_t FAULT_WINDOWS = 150;   // 150 windows of 20 ms, so 3 seconds stuck at the limit is a fault
 const unsigned long CLICK_FREEZE_MS = 200;  // cursor is held still just after a click starts
+const unsigned long CLICK_RELEASE_MS = 250; // CLICK must stay off this long before the button is let go, so a dip during one shrug is ignored
+const unsigned long CLICK_REARM_MS = 400;   // after the button is let go, a new click is blocked for this long
 const bool START_RUNNING = false;     // after power up the Leonardo waits for s or the D9 button
 const float VOLTS_PER_COUNT = 5.0 / 1023.0;
 
@@ -72,6 +74,9 @@ uint16_t topCount[NCH];   // how many windows in a row the reading has been at t
 
 bool running = START_RUNNING;
 bool clickHeld = false;
+bool clickDipping = false;     // true while CLICK has switched off but the button is not yet let go
+unsigned long dipStart = 0;    // when the current dip started
+unsigned long lastRelease = 0; // when the button was last let go
 unsigned long freezeUntil = 0;
 uint8_t plotMode = 0;     // 0 off, 1 effort, 2 volts
 uint8_t printCounter = 0;
@@ -132,6 +137,7 @@ void calibrate() {
     Mouse.release(MOUSE_LEFT);
     clickHeld = false;
   }
+  clickDipping = false;
 
   Serial.println(F("Calibration started. Relax all muscles for 3 seconds."));
   blinkTimes(3);
@@ -218,6 +224,7 @@ void setRunning(bool on) {
     Mouse.release(MOUSE_LEFT);
     clickHeld = false;
   }
+  clickDipping = false;
   // Every run starts from rest, so old values cannot cause a move or a click
   for (uint8_t c = 0; c < NCH; c++) {
     level[c] = 0;
@@ -331,14 +338,29 @@ void loop() {
   if (running) {
     unsigned long now = millis();
 
-    // Left click, held for as long as the CLICK muscle is active so dragging works
-    if (active[CLICK_CH] && !clickHeld) {
-      Mouse.press(MOUSE_LEFT);
-      clickHeld = true;
-      freezeUntil = now + CLICK_FREEZE_MS;
-    } else if (!active[CLICK_CH] && clickHeld) {
-      Mouse.release(MOUSE_LEFT);
-      clickHeld = false;
+    // Left click, held for as long as the CLICK muscle is active so dragging works.
+    // One shrug should give one click, so two rules stop double clicks.
+    // 1. The button is only let go after CLICK has stayed off for CLICK_RELEASE_MS,
+    //    so a short dip in the signal during a shrug does not let go and press again.
+    // 2. After the button is let go, a new press is blocked for CLICK_REARM_MS.
+    if (active[CLICK_CH]) {
+      clickDipping = false;
+      if (!clickHeld && now - lastRelease >= CLICK_REARM_MS) {
+        Mouse.press(MOUSE_LEFT);
+        clickHeld = true;
+        freezeUntil = now + CLICK_FREEZE_MS;
+      }
+    } else if (clickHeld) {
+      if (!clickDipping) {
+        clickDipping = true;
+        dipStart = now;
+      }
+      if (now - dipStart >= CLICK_RELEASE_MS) {
+        Mouse.release(MOUSE_LEFT);
+        clickHeld = false;
+        clickDipping = false;
+        lastRelease = now;
+      }
     }
 
     // Cursor movement, only the strongest direction moves the cursor
