@@ -1,11 +1,5 @@
 /*
-  EMG mouse for the Arduino Leonardo, analogue version
-
-  Each EMG channel ends with the U5 stage. Its OUTPUT is a smooth voltage
-  between 0 and 5 V that rises as the muscle works harder.
-  Each OUTPUT goes into one analogue pin of the Leonardo.
-  The sketch averages each pin over 20 ms, scales it using the calibration
-  and turns it into cursor movement and clicks.
+  
 
   Wiring
     A0  OUTPUT of the LEFT channel
@@ -14,15 +8,23 @@
     A3  OUTPUT of the DOWN channel
     A4  OUTPUT of the CLICK channel
     GND joined to the circuit GND (use a USB isolator when electrodes are on a person)
-    D9  push button to GND that starts or ends, the same as typing s or e
-    D10 push button to GND that starts calibration
+
     D13 status LED, on means running, fast blinking means a channel fault
 
-  Serial Monitor at 115200 baud
+  Serial Monitor at 115200 baud (capital letters work too)
     type s  to start measuring and controlling the mouse
     type e  to end, the Leonardo then waits and does nothing until s is typed again
-    type c  to calibrate
+    type q  for a full calibration of all five channels, one after another
+    type l  to calibrate only the LEFT channel
+    type r  to calibrate only the RIGHT channel
+    type u  to calibrate only the UP channel
+    type d  to calibrate only the DOWN channel
+    type c  to calibrate only the CLICK channel
     type p  to change the Serial Plotter output (off, then effort, then volts)
+
+  Calibrating one channel measures its rest and squeeze levels again and
+  leaves the saved values of the other four channels as they were. This is
+  useful after one pair of electrodes has been moved or replaced.
 */
 
 #include <Mouse.h>
@@ -32,6 +34,8 @@
 const uint8_t NCH = 5;
 const uint8_t chanPin[NCH] = {A0, A1, A2, A3, A4};
 const char* const chanName[NCH] = {"LEFT", "RIGHT", "UP", "DOWN", "CLICK"};
+const char chanKey[NCH] = {'l', 'r', 'u', 'd', 'c'};   // key that calibrates only this channel
+const int8_t ALL_CHANNELS = -1;
 enum { LEFT_CH = 0, RIGHT_CH = 1, UP_CH = 2, DOWN_CH = 3, CLICK_CH = 4 };
 
 const uint8_t ENABLE_PIN = 9;
@@ -45,7 +49,7 @@ const float OFF_LEVEL = 0.20;         // effort below which the channel switches
 const float SMOOTH = 0.4;             // weight of the newest window in the running average
 const int MIN_SPEED = 1;              // cursor pixels per window at a light contraction
 const int MAX_SPEED = 12;             // cursor pixels per window at a strong contraction
-const float ADC_TOP = 1000;           // readings above this are at the 5 V limit set by D5
+const float ADC_TOP = 900;            // about 4.4 V, readings above this are at the top limit set by the 4.7 V Zener clamp
 const float MIN_SPAN = 20;            // a squeeze must raise a channel by more than 20 steps (about 0.1 V) in calibration, or the channel is switched off
 const uint16_t FAULT_WINDOWS = 150;   // 150 windows of 20 ms, so 3 seconds stuck at the limit is a fault
 const unsigned long CLICK_FREEZE_MS = 200;  // cursor is held still just after a click starts
@@ -73,6 +77,7 @@ bool faulty[NCH];
 uint16_t topCount[NCH];   // how many windows in a row the reading has been at the limit
 
 bool running = START_RUNNING;
+bool calSaved = false;         // true once a calibration has been loaded from EEPROM or saved
 bool clickHeld = false;
 bool clickDipping = false;     // true while CLICK has switched off but the button is not yet let go
 unsigned long dipStart = 0;    // when the current dip started
@@ -131,74 +136,126 @@ void loadDefaults() {
 }
 
 
-void calibrate() {
-  // Make sure nothing is pressed while calibrating
+// Let go of the mouse button, so nothing stays pressed during a calibration
+void releaseClick() {
   if (clickHeld) {
     Mouse.release(MOUSE_LEFT);
     clickHeld = false;
   }
   clickDipping = false;
+}
 
-  Serial.println(F("Calibration started. Relax all muscles for 3 seconds."));
-  blinkTimes(3);
+
+// Step 1 of a calibration. Measure the rest level over 3 seconds while the
+// muscles are relaxed. With ALL_CHANNELS every rest level is updated,
+// with one channel number only that channel's rest level is updated.
+void measureRest(int8_t only) {
   float sum[NCH] = {0, 0, 0, 0, 0};
   const uint16_t windows = 3000 / WINDOW_MS;
+  blinkTimes(3);
   for (uint16_t w = 0; w < windows; w++) {
     measureWindow();
     for (uint8_t c = 0; c < NCH; c++) sum[c] += reading[c];
     digitalWrite(LED_PIN, (w / 10) % 2);
   }
-  for (uint8_t c = 0; c < NCH; c++) cal.rest[c] = sum[c] / windows;
-
+  digitalWrite(LED_PIN, LOW);
   for (uint8_t c = 0; c < NCH; c++) {
-    Serial.print(F("Get ready to squeeze for "));
+    if (only == ALL_CHANNELS || only == c) cal.rest[c] = sum[c] / windows;
+  }
+}
+
+
+// Step 2 of a calibration. Ask for a firm 3 second squeeze on channel c
+// and set its strong level from the peak.
+void measureSqueeze(uint8_t c) {
+  const uint16_t windows = 3000 / WINDOW_MS;
+  Serial.print(F("Get ready to squeeze for "));
+  Serial.print(chanName[c]);
+  Serial.println(F(". The LED blinks the channel number, then squeeze firmly for 3 seconds."));
+  delay(1000);
+  blinkTimes(c + 1);
+  delay(500);
+  digitalWrite(LED_PIN, HIGH);
+
+  float smooth = cal.rest[c];
+  float peak = cal.rest[c];
+  for (uint16_t w = 0; w < windows; w++) {
+    measureWindow();
+    smooth = SMOOTH * reading[c] + (1 - SMOOTH) * smooth;
+    if (smooth > peak) peak = smooth;
+  }
+  digitalWrite(LED_PIN, LOW);
+
+  // Use 80 percent of the peak so a comfortable contraction reaches full effort
+  cal.maxv[c] = cal.rest[c] + 0.8 * (peak - cal.rest[c]);
+
+  if (cal.maxv[c] - cal.rest[c] <= MIN_SPAN) {
+    Serial.print(F("Warning, very small signal on "));
     Serial.print(chanName[c]);
-    Serial.println(F(". The LED blinks the channel number, then squeeze firmly for 3 seconds."));
-    delay(1000);
-    blinkTimes(c + 1);
-    delay(500);
-    digitalWrite(LED_PIN, HIGH);
-
-    float smooth = cal.rest[c];
-    float peak = cal.rest[c];
-    for (uint16_t w = 0; w < windows; w++) {
-      measureWindow();
-      smooth = SMOOTH * reading[c] + (1 - SMOOTH) * smooth;
-      if (smooth > peak) peak = smooth;
-    }
-    digitalWrite(LED_PIN, LOW);
-
-    // Use 80 percent of the peak so a comfortable contraction reaches full effort
-    cal.maxv[c] = cal.rest[c] + 0.8 * (peak - cal.rest[c]);
-
-    if (cal.maxv[c] - cal.rest[c] <= MIN_SPAN) {
-      Serial.print(F("Warning, very small signal on "));
-      Serial.print(chanName[c]);
-      Serial.println(F(". This channel is switched off until the next calibration. Check its electrodes, or raise R12 to give it more gain."));
-    }
-    if (peak > ADC_TOP) {
-      Serial.print(F("Warning, "));
-      Serial.print(chanName[c]);
-      Serial.println(F(" reached the 5 V limit. Lower R12 to give this channel less gain."));
-    }
-
+    Serial.print(F(". This channel is switched off for now. Check its electrodes, or raise R14 to give it more gain, then type "));
+    Serial.print(chanKey[c]);
+    Serial.println(F(" to calibrate it again."));
+  }
+  if (peak > ADC_TOP) {
+    Serial.print(F("Warning, "));
     Serial.print(chanName[c]);
-    Serial.print(F(" rest "));
-    Serial.print(cal.rest[c] * VOLTS_PER_COUNT, 2);
-    Serial.print(F(" V, strong "));
-    Serial.print(cal.maxv[c] * VOLTS_PER_COUNT, 2);
-    Serial.println(F(" V"));
-    delay(1000);
+    Serial.println(F(" reached the top limit. Lower R14 to give this channel less gain."));
   }
 
+  Serial.print(chanName[c]);
+  Serial.print(F(" rest "));
+  Serial.print(cal.rest[c] * VOLTS_PER_COUNT, 2);
+  Serial.print(F(" V, strong "));
+  Serial.print(cal.maxv[c] * VOLTS_PER_COUNT, 2);
+  Serial.println(F(" V"));
+}
+
+
+// Save to EEPROM and start every channel again from rest
+void saveCalibration() {
   cal.magic = CAL_MAGIC;
   EEPROM.put(0, cal);
+  calSaved = true;
   for (uint8_t c = 0; c < NCH; c++) {
     level[c] = 0;
     active[c] = false;
     topCount[c] = 0;
   }
+  // Keys typed during the calibration are thrown away, so pressing a key
+  // twice by mistake does not start a second calibration straight after
+  while (Serial.available()) Serial.read();
   Serial.println(F("Calibration saved."));
+}
+
+
+// Full calibration, typed q or the D10 button.
+// Rest for all channels, then a squeeze for each channel in turn.
+void calibrateAll() {
+  releaseClick();
+  Serial.println(F("Full calibration started. Relax all muscles for 3 seconds."));
+  measureRest(ALL_CHANNELS);
+  for (uint8_t c = 0; c < NCH; c++) {
+    measureSqueeze(c);
+    delay(1000);
+  }
+  saveCalibration();
+}
+
+
+// Calibrate channel c only, typed l, r, u, d or c.
+// The other four channels keep their saved values.
+void calibrateOne(uint8_t c) {
+  releaseClick();
+  Serial.print(F("Calibrating "));
+  Serial.print(chanName[c]);
+  Serial.println(F(" only. Relax all muscles for 3 seconds."));
+  measureRest(c);
+  measureSqueeze(c);
+  delay(1000);   // time to relax before the mouse is controlled again
+  if (!calSaved) {
+    Serial.println(F("The other channels still use default values. Type q to calibrate all of them."));
+  }
+  saveCalibration();
 }
 
 
@@ -220,11 +277,7 @@ bool buttonPressed(uint8_t pin, uint8_t &lastRead, unsigned long &lastChange, ui
 // Start or end measuring and mouse control
 void setRunning(bool on) {
   running = on;
-  if (clickHeld) {
-    Mouse.release(MOUSE_LEFT);
-    clickHeld = false;
-  }
-  clickDipping = false;
+  releaseClick();
   // Every run starts from rest, so old values cannot cause a move or a click
   for (uint8_t c = 0; c < NCH; c++) {
     level[c] = 0;
@@ -260,11 +313,14 @@ void setup() {
   EEPROM.get(0, cal);
   if (cal.magic != CAL_MAGIC) {
     loadDefaults();
-    Serial.println(F("No calibration found, using default values. Press the calibrate button or type c."));
+    calSaved = false;
+    Serial.println(F("No calibration found, using default values. Press the calibrate button or type q."));
   } else {
+    calSaved = true;
     Serial.println(F("Calibration loaded."));
   }
-  Serial.println(F("Type s to start, e to end, c to calibrate, p for the plotter."));
+  Serial.println(F("Type s to start, e to end, p for the plotter."));
+  Serial.println(F("Type q to calibrate all channels, or l, r, u, d or c to calibrate only LEFT, RIGHT, UP, DOWN or CLICK."));
 
   Mouse.begin();
 }
@@ -273,17 +329,21 @@ void setup() {
 void loop() {
   // Buttons and serial commands are checked first, so they work whether or not it is running
   if (buttonPressed(ENABLE_PIN, enLast, enChange, enStable)) setRunning(!running);
-  if (buttonPressed(CAL_PIN, calLast, calChange, calStable)) calibrate();
+  if (buttonPressed(CAL_PIN, calLast, calChange, calStable)) calibrateAll();
   if (Serial.available()) {
     char ch = Serial.read();
-    if ((ch == 's' || ch == 'S') && !running) setRunning(true);
-    if ((ch == 'e' || ch == 'E') && running) setRunning(false);
-    if (ch == 'c' || ch == 'C') calibrate();
-    if (ch == 'p' || ch == 'P') plotMode = (plotMode + 1) % 3;
+    if (ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';   // capital letters work the same
+    if (ch == 's' && !running) setRunning(true);
+    if (ch == 'e' && running) setRunning(false);
+    if (ch == 'p') plotMode = (plotMode + 1) % 3;
+    if (ch == 'q') calibrateAll();
+    for (uint8_t c = 0; c < NCH; c++) {
+      if (ch == chanKey[c]) calibrateOne(c);
+    }
   }
 
   // After e, stop here. Nothing is measured and the mouse is left alone.
-  // The loop only keeps checking for s, c, p or a button press.
+  // The loop only keeps checking for typed keys and the buttons.
   if (!running) return;
 
   measureWindow();
@@ -298,7 +358,7 @@ void loop() {
     float n = usable ? normalise(c, reading[c]) : 0;
     level[c] = SMOOTH * n + (1 - SMOOTH) * level[c];
 
-    // A reading stuck at the 5 V limit for 3 seconds usually means an electrode
+    // A reading stuck at the top limit for 3 seconds usually means an electrode
     // has come off and the channel is full of mains hum. The channel is ignored
     // until the reading comes back down.
     if (reading[c] > ADC_TOP) {
@@ -310,7 +370,9 @@ void loop() {
     if (nowFaulty && !faulty[c]) {
       Serial.print(F("FAULT "));
       Serial.print(chanName[c]);
-      Serial.println(F(" is stuck at 5 V. Check its electrodes."));
+      Serial.print(F(" is stuck at the top limit. Check its electrodes, then type "));
+      Serial.print(chanKey[c]);
+      Serial.println(F(" to calibrate it again."));
     }
     if (!nowFaulty && faulty[c]) {
       Serial.print(chanName[c]);
